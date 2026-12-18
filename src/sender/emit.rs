@@ -13,6 +13,7 @@ use crate::packet::{write_header, PacketEncodeSecurity};
 use crate::types::{MessageKey, PacketAuth, PacketHeader, HEADER_LENGTH};
 
 use super::plan::{ParityContext, SendPlan};
+use super::DestinationFailure;
 
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -26,12 +27,26 @@ pub struct SendScratch {
     rs_data_buffers: Vec<Vec<u8>>,
     rs_parity_buffers: Vec<Vec<u8>>,
     rs_codec: Option<reed_solomon_engine::Codec>,
+    fanout_targets: Vec<EmitTarget>,
 }
 
 impl SendScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Lends out the reusable destination list for a fan-out send, filled
+    /// with `destinations`. Hand it back with [`Self::return_fanout_targets`].
+    pub(super) fn take_fanout_targets(&mut self, destinations: &[SocketAddr]) -> Vec<EmitTarget> {
+        let mut targets = std::mem::take(&mut self.fanout_targets);
+        targets.clear();
+        targets.extend(destinations.iter().copied().map(EmitTarget::new));
+        targets
+    }
+
+    pub(super) fn return_fanout_targets(&mut self, targets: Vec<EmitTarget>) {
+        self.fanout_targets = targets;
     }
 
     fn ensure_for_plan(&mut self, plan: &SendPlan) {
@@ -68,6 +83,37 @@ impl SendScratch {
     }
 }
 
+/// One destination of an emission and how far sending to it got.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EmitTarget {
+    destination: SocketAddr,
+    packets_sent: usize,
+    failed: bool,
+}
+
+impl EmitTarget {
+    pub(super) fn new(destination: SocketAddr) -> Self {
+        Self {
+            destination,
+            packets_sent: 0,
+            failed: false,
+        }
+    }
+}
+
+/// An emission that ran to its end: every packet went to every destination
+/// that had not failed by then. `failures` lists the destinations that did,
+/// in the order they failed; when it names them all, emission stopped early.
+#[derive(Debug)]
+pub(super) struct EmitOutcome {
+    pub(super) key: MessageKey,
+    pub(super) packets_sent: usize,
+    pub(super) failures: Vec<DestinationFailure>,
+}
+
+/// An error that stopped emission to every destination at once, such as a
+/// packet that could not be encoded. Destinations that had already failed
+/// are not reported alongside it.
 #[derive(Debug)]
 pub(super) struct EmitFailure {
     pub(super) key: MessageKey,
@@ -85,10 +131,80 @@ impl EmitFailure {
     }
 }
 
+/// Why emission stopped before the last packet.
+enum EmitAbort {
+    /// An error that affects every destination alike.
+    Fatal(UniUdpError),
+    /// Every destination has failed, so there is no one left to send to.
+    NoDestinationsLeft,
+}
+
+impl From<UniUdpError> for EmitAbort {
+    fn from(error: UniUdpError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+type EmitStep = std::result::Result<(), EmitAbort>;
+
+fn finish_emission(
+    key: MessageKey,
+    step_result: EmitStep,
+    packets_sent: usize,
+    failures: Vec<DestinationFailure>,
+) -> std::result::Result<EmitOutcome, EmitFailure> {
+    match step_result {
+        Ok(()) | Err(EmitAbort::NoDestinationsLeft) => Ok(EmitOutcome {
+            key,
+            packets_sent,
+            failures,
+        }),
+        Err(EmitAbort::Fatal(error)) => Err(EmitFailure::new(key, packets_sent, error)),
+    }
+}
+
+/// Records how one datagram send to `target` went. A failed destination is
+/// dropped from the rest of the emission.
+fn record_send_result(
+    target: &mut EmitTarget,
+    result: Result<()>,
+    packets_sent: &mut usize,
+    failures: &mut Vec<DestinationFailure>,
+) {
+    match result {
+        Ok(()) => {
+            target.packets_sent = target.packets_sent.saturating_add(1);
+            *packets_sent = packets_sent.saturating_add(1);
+        }
+        Err(error) => {
+            target.failed = true;
+            failures.push(DestinationFailure::new(
+                target.destination,
+                target.packets_sent,
+                error,
+            ));
+        }
+    }
+}
+
+fn check_full_send(sent: usize, packet_len: usize) -> Result<()> {
+    if sent == packet_len {
+        Ok(())
+    } else {
+        Err(UniUdpError::encode(
+            EncodeContext::Packet,
+            "short UDP datagram send",
+        ))
+    }
+}
+
+fn rs_codec_missing() -> UniUdpError {
+    UniUdpError::encode(EncodeContext::Packet, "RS codec not initialized")
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EmitContext<'a> {
     socket: &'a UdpSocket,
-    destination: SocketAddr,
     packet_auth: Option<&'a PacketAuth>,
     delay: Duration,
 }
@@ -96,14 +212,15 @@ struct EmitContext<'a> {
 struct EmitRuntime<'a> {
     buffer: &'a mut [u8],
     pace: &'a mut dyn FnMut(Duration),
-    packets_sent: &'a mut usize,
+    packets_sent: usize,
+    targets: &'a mut [EmitTarget],
+    failures: Vec<DestinationFailure>,
 }
 
 #[cfg(feature = "tokio")]
 #[derive(Debug, Clone, Copy)]
 struct TokioEmitContext<'a> {
     socket: &'a TokioUdpSocket,
-    destination: SocketAddr,
     packet_auth: Option<&'a PacketAuth>,
     delay: Duration,
 }
@@ -111,151 +228,194 @@ struct TokioEmitContext<'a> {
 #[cfg(feature = "tokio")]
 struct TokioEmitRuntime<'a> {
     buffer: &'a mut [u8],
-    packets_sent: &'a mut usize,
+    packets_sent: usize,
+    targets: &'a mut [EmitTarget],
+    failures: Vec<DestinationFailure>,
 }
 
+/// Emits every packet of `plan` to each of `targets`.
+///
+/// Each datagram goes to all remaining destinations before the next one is
+/// built, so the destinations progress together and FEC parity is encoded
+/// once. The pacing delay is applied between datagrams, not between their
+/// copies. A destination whose send fails is dropped and reported in
+/// [`EmitOutcome::failures`]; the others continue.
 pub(super) fn emit_with_socket_and_pacer_with_scratch<F>(
     socket: &UdpSocket,
-    destination: SocketAddr,
+    targets: &mut [EmitTarget],
     data: &[u8],
     packet_auth: Option<&PacketAuth>,
     plan: SendPlan,
     mut pace: F,
     scratch: &mut SendScratch,
-) -> std::result::Result<MessageKey, EmitFailure>
+) -> std::result::Result<EmitOutcome, EmitFailure>
 where
     F: FnMut(Duration),
 {
+    debug_assert!(!targets.is_empty(), "emission needs a destination");
     scratch.ensure_for_plan(&plan);
     let emit_context = EmitContext {
         socket,
-        destination,
         packet_auth,
         delay: plan.delay,
     };
     let parity_context = plan.parity_context();
-    let mut packets_sent = 0_usize;
     let mut runtime = EmitRuntime {
         buffer: scratch.packet_buffer.as_mut_slice(),
         pace: &mut pace,
-        packets_sent: &mut packets_sent,
+        packets_sent: 0,
+        targets,
+        failures: Vec::new(),
+    };
+    let mut rs = match plan.fec_mode {
+        FecMode::None => None,
+        FecMode::ReedSolomon { .. } => match scratch.rs_codec.as_ref() {
+            Some(codec) => Some(RsScratchRef {
+                data_buffers: &mut scratch.rs_data_buffers,
+                parity_buffers: &mut scratch.rs_parity_buffers,
+                codec,
+            }),
+            None => return Err(EmitFailure::new(plan.key, 0, rs_codec_missing())),
+        },
     };
 
     // Keep sync/async loops structurally parallel for readability.
+    let mut step_result = Ok(());
     for chunk_idx in 0..plan.total_chunks {
-        let (start_idx, stop_idx) = plan.chunk_bounds(chunk_idx);
-        let payload_len = stop_idx.saturating_sub(start_idx);
-        let payload_slice = &data[start_idx..stop_idx];
-        let mut header = plan.data_header(chunk_idx, payload_len);
-
-        if let Err(error) = emit_attempts(&emit_context, &mut runtime, &mut header, payload_slice) {
-            return Err(EmitFailure::new(plan.key, *runtime.packets_sent, error));
-        }
-        match plan.fec_mode {
-            FecMode::None => {}
-            FecMode::ReedSolomon { .. } => {
-                let codec = match scratch.rs_codec.as_ref() {
-                    Some(c) => c,
-                    None => {
-                        return Err(EmitFailure::new(
-                            plan.key,
-                            *runtime.packets_sent,
-                            UniUdpError::encode(EncodeContext::Packet, "RS codec not initialized"),
-                        ));
-                    }
-                };
-                let mut rs = RsScratchRef {
-                    data_buffers: &mut scratch.rs_data_buffers,
-                    parity_buffers: &mut scratch.rs_parity_buffers,
-                    codec,
-                };
-                if let Err(error) = maybe_emit_rs_parity_group(
-                    &parity_context,
-                    chunk_idx,
-                    payload_slice,
-                    &mut rs,
-                    &emit_context,
-                    &mut runtime,
-                ) {
-                    return Err(EmitFailure::new(plan.key, *runtime.packets_sent, error));
-                }
-            }
+        step_result = emit_chunk(
+            &plan,
+            &parity_context,
+            chunk_idx,
+            data,
+            rs.as_mut(),
+            &emit_context,
+            &mut runtime,
+        );
+        if step_result.is_err() {
+            break;
         }
     }
 
-    Ok(plan.key)
+    finish_emission(
+        plan.key,
+        step_result,
+        runtime.packets_sent,
+        runtime.failures,
+    )
 }
 
 #[cfg(feature = "tokio")]
 pub(super) async fn emit_with_tokio_socket_with_scratch(
     socket: &TokioUdpSocket,
-    destination: SocketAddr,
+    targets: &mut [EmitTarget],
     data: &[u8],
     packet_auth: Option<&PacketAuth>,
     plan: SendPlan,
     scratch: &mut SendScratch,
-) -> std::result::Result<MessageKey, EmitFailure> {
+) -> std::result::Result<EmitOutcome, EmitFailure> {
+    debug_assert!(!targets.is_empty(), "emission needs a destination");
     scratch.ensure_for_plan(&plan);
-    let mut packets_sent = 0_usize;
     let emit_context = TokioEmitContext {
         socket,
-        destination,
         packet_auth,
         delay: plan.delay,
     };
     let parity_context = plan.parity_context();
     let mut runtime = TokioEmitRuntime {
         buffer: scratch.packet_buffer.as_mut_slice(),
-        packets_sent: &mut packets_sent,
+        packets_sent: 0,
+        targets,
+        failures: Vec::new(),
+    };
+    let mut rs = match plan.fec_mode {
+        FecMode::None => None,
+        FecMode::ReedSolomon { .. } => match scratch.rs_codec.as_ref() {
+            Some(codec) => Some(RsScratchRef {
+                data_buffers: &mut scratch.rs_data_buffers,
+                parity_buffers: &mut scratch.rs_parity_buffers,
+                codec,
+            }),
+            None => return Err(EmitFailure::new(plan.key, 0, rs_codec_missing())),
+        },
     };
 
+    let mut step_result = Ok(());
     for chunk_idx in 0..plan.total_chunks {
-        let (start_idx, stop_idx) = plan.chunk_bounds(chunk_idx);
-        let payload_len = stop_idx.saturating_sub(start_idx);
-        let payload_slice = &data[start_idx..stop_idx];
-        let mut header = plan.data_header(chunk_idx, payload_len);
-
-        if let Err(error) =
-            emit_attempts_async(&emit_context, &mut runtime, &mut header, payload_slice).await
-        {
-            return Err(EmitFailure::new(plan.key, *runtime.packets_sent, error));
-        }
-
-        match plan.fec_mode {
-            FecMode::None => {}
-            FecMode::ReedSolomon { .. } => {
-                let codec = match scratch.rs_codec.as_ref() {
-                    Some(c) => c,
-                    None => {
-                        return Err(EmitFailure::new(
-                            plan.key,
-                            *runtime.packets_sent,
-                            UniUdpError::encode(EncodeContext::Packet, "RS codec not initialized"),
-                        ));
-                    }
-                };
-                let mut rs = RsScratchRef {
-                    data_buffers: &mut scratch.rs_data_buffers,
-                    parity_buffers: &mut scratch.rs_parity_buffers,
-                    codec,
-                };
-                if let Err(error) = maybe_emit_rs_parity_group_async(
-                    &parity_context,
-                    chunk_idx,
-                    payload_slice,
-                    &mut rs,
-                    &emit_context,
-                    &mut runtime,
-                )
-                .await
-                {
-                    return Err(EmitFailure::new(plan.key, *runtime.packets_sent, error));
-                }
-            }
+        step_result = emit_chunk_async(
+            &plan,
+            &parity_context,
+            chunk_idx,
+            data,
+            rs.as_mut(),
+            &emit_context,
+            &mut runtime,
+        )
+        .await;
+        if step_result.is_err() {
+            break;
         }
     }
 
-    Ok(plan.key)
+    finish_emission(
+        plan.key,
+        step_result,
+        runtime.packets_sent,
+        runtime.failures,
+    )
+}
+
+fn emit_chunk(
+    plan: &SendPlan,
+    parity_context: &ParityContext,
+    chunk_idx: usize,
+    data: &[u8],
+    rs: Option<&mut RsScratchRef<'_>>,
+    emit_context: &EmitContext<'_>,
+    runtime: &mut EmitRuntime<'_>,
+) -> EmitStep {
+    let (start_idx, stop_idx) = plan.chunk_bounds(chunk_idx);
+    let payload_slice = &data[start_idx..stop_idx];
+    let mut header = plan.data_header(chunk_idx, payload_slice.len());
+    emit_attempts(emit_context, runtime, &mut header, payload_slice)?;
+    if let Some(rs) = rs {
+        maybe_emit_rs_parity_group(
+            parity_context,
+            chunk_idx,
+            payload_slice,
+            rs,
+            emit_context,
+            runtime,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tokio")]
+async fn emit_chunk_async(
+    plan: &SendPlan,
+    parity_context: &ParityContext,
+    chunk_idx: usize,
+    data: &[u8],
+    rs: Option<&mut RsScratchRef<'_>>,
+    emit_context: &TokioEmitContext<'_>,
+    runtime: &mut TokioEmitRuntime<'_>,
+) -> EmitStep {
+    let (start_idx, stop_idx) = plan.chunk_bounds(chunk_idx);
+    let payload_slice = &data[start_idx..stop_idx];
+    let mut header = plan.data_header(chunk_idx, payload_slice.len());
+    emit_attempts_async(emit_context, runtime, &mut header, payload_slice).await?;
+    if let Some(rs) = rs {
+        maybe_emit_rs_parity_group_async(
+            parity_context,
+            chunk_idx,
+            payload_slice,
+            rs,
+            emit_context,
+            runtime,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn write_packet_into(
@@ -305,23 +465,32 @@ fn emit_attempts(
     runtime: &mut EmitRuntime<'_>,
     header: &mut PacketHeader,
     payload: &[u8],
-) -> Result<()> {
+) -> EmitStep {
+    let EmitRuntime {
+        buffer,
+        pace,
+        packets_sent,
+        targets,
+        failures,
+    } = runtime;
     for attempt in 1..=header.redundancy {
         header.attempt = attempt;
-        let packet_len = write_packet_into(runtime.buffer, header, payload, context.packet_auth)?;
-        if *runtime.packets_sent > 0 && !context.delay.is_zero() {
-            (runtime.pace)(context.delay);
+        let packet_len = write_packet_into(buffer, header, payload, context.packet_auth)?;
+        if *packets_sent > 0 && !context.delay.is_zero() {
+            pace(context.delay);
         }
-        let sent = context
-            .socket
-            .send_to(&runtime.buffer[..packet_len], context.destination)?;
-        if sent != packet_len {
-            return Err(UniUdpError::encode(
-                EncodeContext::Packet,
-                "short UDP datagram send",
-            ));
+        let datagram = &buffer[..packet_len];
+        for target in targets.iter_mut().filter(|target| !target.failed) {
+            let result = context
+                .socket
+                .send_to(datagram, target.destination)
+                .map_err(UniUdpError::from)
+                .and_then(|sent| check_full_send(sent, packet_len));
+            record_send_result(target, result, packets_sent, failures);
         }
-        *runtime.packets_sent = (*runtime.packets_sent).saturating_add(1);
+        if failures.len() == targets.len() {
+            return Err(EmitAbort::NoDestinationsLeft);
+        }
     }
     Ok(())
 }
@@ -332,24 +501,32 @@ async fn emit_attempts_async(
     runtime: &mut TokioEmitRuntime<'_>,
     header: &mut PacketHeader,
     payload: &[u8],
-) -> Result<()> {
+) -> EmitStep {
+    let TokioEmitRuntime {
+        buffer,
+        packets_sent,
+        targets,
+        failures,
+    } = runtime;
     for attempt in 1..=header.redundancy {
         header.attempt = attempt;
-        let packet_len = write_packet_into(runtime.buffer, header, payload, context.packet_auth)?;
-        if *runtime.packets_sent > 0 && !context.delay.is_zero() {
+        let packet_len = write_packet_into(buffer, header, payload, context.packet_auth)?;
+        if *packets_sent > 0 && !context.delay.is_zero() {
             tokio_sleep(context.delay).await;
         }
-        let sent = context
-            .socket
-            .send_to(&runtime.buffer[..packet_len], context.destination)
-            .await?;
-        if sent != packet_len {
-            return Err(UniUdpError::encode(
-                EncodeContext::Packet,
-                "short UDP datagram send",
-            ));
+        let datagram = &buffer[..packet_len];
+        for target in targets.iter_mut().filter(|target| !target.failed) {
+            let result = context
+                .socket
+                .send_to(datagram, target.destination)
+                .await
+                .map_err(UniUdpError::from)
+                .and_then(|sent| check_full_send(sent, packet_len));
+            record_send_result(target, result, packets_sent, failures);
         }
-        *runtime.packets_sent = (*runtime.packets_sent).saturating_add(1);
+        if failures.len() == targets.len() {
+            return Err(EmitAbort::NoDestinationsLeft);
+        }
     }
     Ok(())
 }
@@ -404,12 +581,34 @@ fn buffer_rs_data_shard(
     buf[..payload_slice.len()].copy_from_slice(payload_slice);
 }
 
-fn encode_and_emit_rs_parity(
+/// Buffers this chunk's data shard and reports whether its parity group is
+/// now complete.
+fn buffer_rs_shard_and_check_group(
+    parity_context: &ParityContext,
+    chunk_idx: usize,
+    payload_slice: &[u8],
+    rs: &mut RsScratchRef<'_>,
+) -> bool {
+    let chunk_size = usize::from(parity_context.chunk_size_u16);
+    buffer_rs_data_shard(
+        parity_context.fec_group_size,
+        chunk_idx,
+        payload_slice,
+        chunk_size,
+        rs.data_buffers,
+    );
+
+    let group_offset = chunk_idx % parity_context.fec_group_size;
+    group_offset == (parity_context.fec_group_size - 1)
+        || chunk_idx == (parity_context.total_chunks - 1)
+}
+
+/// Encodes the parity shards of the group that ends at `chunk_idx` into
+/// `rs.parity_buffers`.
+fn encode_rs_parity(
     parity_context: &ParityContext,
     chunk_idx: usize,
     rs: &mut RsScratchRef<'_>,
-    emit_context: &EmitContext<'_>,
-    runtime: &mut EmitRuntime<'_>,
 ) -> Result<()> {
     let (data_shards, parity_shards) = parity_context.fec_mode.rs_params();
     let ds = usize::from(data_shards);
@@ -432,11 +631,31 @@ fn encode_and_emit_rs_parity(
     // Collecting pointer slices here cost two allocations per parity group.
     rs.codec
         .encode(&rs.data_buffers[..ds], &mut rs.parity_buffers[..ps])
-        .map_err(|_| UniUdpError::encode(EncodeContext::Packet, "RS encoding failed"))?;
+        .map_err(|_| UniUdpError::encode(EncodeContext::Packet, "RS encoding failed"))
+}
 
-    // Emit parity packets
-    let group_start = chunk_idx - group_offset;
-    for (pi, parity_buf) in rs.parity_buffers.iter().enumerate().take(ps) {
+fn maybe_emit_rs_parity_group(
+    parity_context: &ParityContext,
+    chunk_idx: usize,
+    payload_slice: &[u8],
+    rs: &mut RsScratchRef<'_>,
+    emit_context: &EmitContext<'_>,
+    runtime: &mut EmitRuntime<'_>,
+) -> EmitStep {
+    if !buffer_rs_shard_and_check_group(parity_context, chunk_idx, payload_slice, rs) {
+        return Ok(());
+    }
+    encode_rs_parity(parity_context, chunk_idx, rs)?;
+
+    let (data_shards, parity_shards) = parity_context.fec_mode.rs_params();
+    let chunk_size = usize::from(parity_context.chunk_size_u16);
+    let group_start = chunk_idx - chunk_idx % parity_context.fec_group_size;
+    for (pi, parity_buf) in rs
+        .parity_buffers
+        .iter()
+        .enumerate()
+        .take(usize::from(parity_shards))
+    {
         let parity_field = pack_rs_parity_field(data_shards, parity_shards, pi as u8)?;
         let mut header = build_parity_header(parity_context, group_start, parity_field);
         emit_attempts(
@@ -449,63 +668,29 @@ fn encode_and_emit_rs_parity(
     Ok(())
 }
 
-fn maybe_emit_rs_parity_group(
+#[cfg(feature = "tokio")]
+async fn maybe_emit_rs_parity_group_async(
     parity_context: &ParityContext,
     chunk_idx: usize,
     payload_slice: &[u8],
     rs: &mut RsScratchRef<'_>,
-    emit_context: &EmitContext<'_>,
-    runtime: &mut EmitRuntime<'_>,
-) -> Result<()> {
-    let chunk_size = usize::from(parity_context.chunk_size_u16);
-    buffer_rs_data_shard(
-        parity_context.fec_group_size,
-        chunk_idx,
-        payload_slice,
-        chunk_size,
-        rs.data_buffers,
-    );
-
-    let group_offset = chunk_idx % parity_context.fec_group_size;
-    let group_complete = group_offset == (parity_context.fec_group_size - 1)
-        || chunk_idx == (parity_context.total_chunks - 1);
-    if !group_complete {
-        return Ok(());
-    }
-
-    encode_and_emit_rs_parity(parity_context, chunk_idx, rs, emit_context, runtime)
-}
-
-#[cfg(feature = "tokio")]
-async fn encode_and_emit_rs_parity_async(
-    parity_context: &ParityContext,
-    chunk_idx: usize,
-    rs: &mut RsScratchRef<'_>,
     emit_context: &TokioEmitContext<'_>,
     runtime: &mut TokioEmitRuntime<'_>,
-) -> Result<()> {
+) -> EmitStep {
+    if !buffer_rs_shard_and_check_group(parity_context, chunk_idx, payload_slice, rs) {
+        return Ok(());
+    }
+    encode_rs_parity(parity_context, chunk_idx, rs)?;
+
     let (data_shards, parity_shards) = parity_context.fec_mode.rs_params();
-    let ds = usize::from(data_shards);
-    let ps = usize::from(parity_shards);
-    let group_offset = chunk_idx % parity_context.fec_group_size;
-    let actual_data = group_offset + 1;
     let chunk_size = usize::from(parity_context.chunk_size_u16);
-
-    for buf in rs.data_buffers.iter_mut().take(ds).skip(actual_data) {
-        buf[..chunk_size].fill(0_u8);
-    }
-    for buf in rs.parity_buffers.iter_mut().take(ps) {
-        buf[..chunk_size].fill(0_u8);
-    }
-
-    // As in the sync path: the buffers are already the right length and the codec
-    // is generic over the container, so nothing is collected per group.
-    rs.codec
-        .encode(&rs.data_buffers[..ds], &mut rs.parity_buffers[..ps])
-        .map_err(|_| UniUdpError::encode(EncodeContext::Packet, "RS encoding failed"))?;
-
-    let group_start = chunk_idx - group_offset;
-    for (pi, parity_buf) in rs.parity_buffers.iter().enumerate().take(ps) {
+    let group_start = chunk_idx - chunk_idx % parity_context.fec_group_size;
+    for (pi, parity_buf) in rs
+        .parity_buffers
+        .iter()
+        .enumerate()
+        .take(usize::from(parity_shards))
+    {
         let parity_field = pack_rs_parity_field(data_shards, parity_shards, pi as u8)?;
         let mut header = build_parity_header(parity_context, group_start, parity_field);
         emit_attempts_async(
@@ -517,32 +702,4 @@ async fn encode_and_emit_rs_parity_async(
         .await?;
     }
     Ok(())
-}
-
-#[cfg(feature = "tokio")]
-async fn maybe_emit_rs_parity_group_async(
-    parity_context: &ParityContext,
-    chunk_idx: usize,
-    payload_slice: &[u8],
-    rs: &mut RsScratchRef<'_>,
-    emit_context: &TokioEmitContext<'_>,
-    runtime: &mut TokioEmitRuntime<'_>,
-) -> Result<()> {
-    let chunk_size = usize::from(parity_context.chunk_size_u16);
-    buffer_rs_data_shard(
-        parity_context.fec_group_size,
-        chunk_idx,
-        payload_slice,
-        chunk_size,
-        rs.data_buffers,
-    );
-
-    let group_offset = chunk_idx % parity_context.fec_group_size;
-    let group_complete = group_offset == (parity_context.fec_group_size - 1)
-        || chunk_idx == (parity_context.total_chunks - 1);
-    if !group_complete {
-        return Ok(());
-    }
-
-    encode_and_emit_rs_parity_async(parity_context, chunk_idx, rs, emit_context, runtime).await
 }

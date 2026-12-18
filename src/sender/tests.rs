@@ -1,6 +1,8 @@
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 
-use super::{MessageIdStart, SendFailure, SendRequest, Sender, SenderId};
+use super::{
+    FanoutRequest, MessageIdStart, SendFailure, SendRequest, SendScratch, Sender, SenderId,
+};
 use crate::types::{SendIdentityOverrides, SendOptions};
 use crate::{UniUdpError, ValidationContext};
 
@@ -539,4 +541,71 @@ fn send_with_socket_emission_error_exposes_reserved_key_and_progress() {
         .reserve_message_key()
         .expect("failed emission should still consume reserved message_id");
     assert_eq!(next.message_id, 1);
+}
+
+#[test]
+fn fanout_paces_between_datagrams_not_between_copies() {
+    let sender = Sender::with_identity(SenderId(0xAA32), 0xBB32);
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender socket");
+    let receiver_a = UdpSocket::bind("127.0.0.1:0").expect("bind receiver a");
+    let receiver_b = UdpSocket::bind("127.0.0.1:0").expect("bind receiver b");
+    let destinations = [
+        receiver_a.local_addr().expect("receiver a addr"),
+        receiver_b.local_addr().expect("receiver b addr"),
+    ];
+    let delay = std::time::Duration::from_millis(1);
+    // Three chunks, each sent twice: six datagrams per destination.
+    let options = SendOptions::new()
+        .with_chunk_size(4)
+        .with_redundancy(2)
+        .with_delay(delay);
+
+    let mut single_pauses = Vec::new();
+    sender
+        .send_with_socket_with_pacer(
+            &socket,
+            SendRequest::new(destinations[0], b"twelve bytes").with_options(options.clone()),
+            |pause| single_pauses.push(pause),
+        )
+        .expect("single send");
+
+    let mut fanout_pauses = Vec::new();
+    sender
+        .send_fanout_with_socket_with_pacer_and_scratch(
+            &socket,
+            FanoutRequest::new(&destinations, b"twelve bytes").with_options(options),
+            |pause| fanout_pauses.push(pause),
+            &mut SendScratch::new(),
+        )
+        .expect("fan-out send");
+
+    assert_eq!(single_pauses, vec![delay; 5]);
+    assert_eq!(fanout_pauses, single_pauses);
+}
+
+#[test]
+fn fanout_pacing_is_unchanged_by_a_failed_destination() {
+    let sender = Sender::with_identity(SenderId(0xAA33), 0xBB33);
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender socket");
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    let failing = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9999, 0, 0));
+    let destinations = [failing, receiver.local_addr().expect("receiver addr")];
+    let delay = std::time::Duration::from_millis(1);
+    let options = SendOptions::new()
+        .with_chunk_size(4)
+        .with_redundancy(2)
+        .with_delay(delay);
+
+    let mut pauses = Vec::new();
+    let failure = sender
+        .send_fanout_with_socket_with_pacer_and_scratch(
+            &socket,
+            FanoutRequest::new(&destinations, b"twelve bytes").with_options(options),
+            |pause| pauses.push(pause),
+            &mut SendScratch::new(),
+        )
+        .expect_err("ipv6 destination fails");
+
+    assert_eq!(pauses, vec![delay; 5]);
+    assert_eq!(failure.packets_sent(), 6);
 }

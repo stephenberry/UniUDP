@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Mutex;
 
 use crate::error::{Result, UniUdpError, ValidationContext};
@@ -15,7 +16,7 @@ mod tracking;
 
 pub use builder::{MessageIdStart, SenderBuilder};
 pub use emit::SendScratch;
-pub use request::SendRequest;
+pub use request::{FanoutRequest, SendRequest};
 
 use plan::SendPlan;
 use tracking::SenderMessageTracking;
@@ -29,12 +30,21 @@ pub const DEFAULT_MAX_TRACKED_SENDERS: usize = 4096;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SendFailure {
+    /// The send was rejected before any packet went out. No message key was
+    /// reserved.
     Preflight(Box<UniUdpError>),
+    /// Emission stopped partway because a datagram could not be built, such
+    /// as a packet that failed to encode. Errors from sending a datagram are
+    /// reported here for a single-destination send and as
+    /// [`SendFailure::Fanout`] for a fan-out send.
     Emission {
         key: MessageKey,
         packets_sent: usize,
         error: Box<UniUdpError>,
     },
+    /// A fan-out send could not reach one or more of its destinations. See
+    /// [`FanoutFailure`].
+    Fanout(Box<FanoutFailure>),
 }
 
 impl SendFailure {
@@ -55,6 +65,7 @@ impl SendFailure {
         match self {
             Self::Preflight(_) => None,
             Self::Emission { key, .. } => Some(*key),
+            Self::Fanout(failure) => Some(failure.key),
         }
     }
 
@@ -63,21 +74,38 @@ impl SendFailure {
         match self {
             Self::Preflight(_) => 0,
             Self::Emission { packets_sent, .. } => *packets_sent,
+            Self::Fanout(failure) => failure.packets_sent,
         }
     }
 
+    /// The underlying error. For [`SendFailure::Fanout`] this is the error of
+    /// the first destination that failed; see
+    /// [`SendFailure::destination_failures`] for the rest.
     #[must_use]
     pub fn error(&self) -> &UniUdpError {
         match self {
-            Self::Preflight(error) => error,
-            Self::Emission { error, .. } => error,
+            Self::Preflight(error) | Self::Emission { error, .. } => error,
+            Self::Fanout(failure) => failure.error(),
         }
     }
 
+    /// The destinations a fan-out send failed to reach, in the order they
+    /// failed. Empty for every other kind of failure.
+    #[must_use]
+    pub fn destination_failures(&self) -> &[DestinationFailure] {
+        match self {
+            Self::Fanout(failure) => failure.failures(),
+            Self::Preflight(_) | Self::Emission { .. } => &[],
+        }
+    }
+
+    /// Converts to the underlying error. For [`SendFailure::Fanout`] this is
+    /// the error of the first destination that failed.
     #[must_use]
     pub fn into_error(self) -> UniUdpError {
         match self {
             Self::Preflight(error) | Self::Emission { error, .. } => *error,
+            Self::Fanout(failure) => failure.into_error(),
         }
     }
 }
@@ -94,7 +122,158 @@ impl std::fmt::Display for SendFailure {
                 f,
                 "send emission failed for key={key} after {packets_sent} packet(s): {error}"
             ),
+            Self::Fanout(failure) => failure.fmt(f),
         }
+    }
+}
+
+/// The result of a fan-out send that could not reach every destination.
+///
+/// Each failed destination was dropped at its first error; the others
+/// received the whole message. A destination is dropped for any send error,
+/// including a transient one such as `ENOBUFS` or `WouldBlock`. When every
+/// destination is listed, no destination received the whole message, and
+/// the cause may be the socket itself rather than the destinations.
+#[derive(Debug)]
+pub struct FanoutFailure {
+    key: MessageKey,
+    packets_sent: usize,
+    // Never empty: `FanoutFailure::new` is the only constructor.
+    failures: Vec<DestinationFailure>,
+}
+
+impl FanoutFailure {
+    /// Returns `None` when no destination failed.
+    pub(super) fn new(
+        key: MessageKey,
+        packets_sent: usize,
+        failures: Vec<DestinationFailure>,
+    ) -> Option<Self> {
+        (!failures.is_empty()).then_some(Self {
+            key,
+            packets_sent,
+            failures,
+        })
+    }
+
+    #[must_use]
+    pub fn key(&self) -> MessageKey {
+        self.key
+    }
+
+    /// Datagrams sent across all destinations.
+    #[must_use]
+    pub fn packets_sent(&self) -> usize {
+        self.packets_sent
+    }
+
+    /// The destinations that failed, in the order they failed. Never empty.
+    #[must_use]
+    pub fn failures(&self) -> &[DestinationFailure] {
+        &self.failures
+    }
+
+    #[must_use]
+    pub fn into_failures(self) -> Vec<DestinationFailure> {
+        self.failures
+    }
+
+    /// The first destination that failed.
+    #[must_use]
+    pub fn first(&self) -> &DestinationFailure {
+        self.failures.first().expect(FANOUT_FAILURES_NON_EMPTY)
+    }
+
+    /// The error of the first destination that failed.
+    #[must_use]
+    pub fn error(&self) -> &UniUdpError {
+        &self.first().error
+    }
+
+    /// Converts to the error of the first destination that failed.
+    #[must_use]
+    pub fn into_error(self) -> UniUdpError {
+        self.failures
+            .into_iter()
+            .next()
+            .expect(FANOUT_FAILURES_NON_EMPTY)
+            .error
+    }
+}
+
+const FANOUT_FAILURES_NON_EMPTY: &str = "FanoutFailure always lists at least one destination";
+
+impl std::fmt::Display for FanoutFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "fan-out send for key={} failed for {} destination(s) after {} packet(s); first: {}",
+            self.key,
+            self.failures.len(),
+            self.packets_sent,
+            self.first()
+        )
+    }
+}
+
+impl std::error::Error for FanoutFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error())
+    }
+}
+
+/// A destination that a fan-out send stopped sending to after an error.
+#[derive(Debug)]
+pub struct DestinationFailure {
+    destination: SocketAddr,
+    packets_sent: usize,
+    error: UniUdpError,
+}
+
+impl DestinationFailure {
+    pub(super) fn new(destination: SocketAddr, packets_sent: usize, error: UniUdpError) -> Self {
+        Self {
+            destination,
+            packets_sent,
+            error,
+        }
+    }
+
+    #[must_use]
+    pub fn destination(&self) -> SocketAddr {
+        self.destination
+    }
+
+    /// Datagrams sent to this destination before it failed.
+    #[must_use]
+    pub fn packets_sent(&self) -> usize {
+        self.packets_sent
+    }
+
+    #[must_use]
+    pub fn error(&self) -> &UniUdpError {
+        &self.error
+    }
+
+    #[must_use]
+    pub fn into_error(self) -> UniUdpError {
+        self.error
+    }
+}
+
+impl std::fmt::Display for DestinationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} after {} packet(s): {}",
+            self.destination, self.packets_sent, self.error
+        )
+    }
+}
+
+impl std::error::Error for DestinationFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
     }
 }
 

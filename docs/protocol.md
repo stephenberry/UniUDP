@@ -130,6 +130,8 @@ MessageKey = (sender_id, session_nonce, message_id)
 
 The receiver uses this triple for deduplication, replay detection, and message reassembly.
 
+A fan-out send (`Sender::send_fanout_with_socket`) emits the same packets, under one `MessageKey`, to several destinations. Nothing on the wire marks a copy: each destination sees an ordinary message, and a receiver that gets more than one copy handles the extras like the repeats of `redundancy > 1`: while the message is being reassembled they are rejected as replays (or by the source policy, when they come from another source address), and after it completes they are counted as duplicates.
+
 ## Parsing
 
 UniUDP provides three parse functions with increasing levels of detail:

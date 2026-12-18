@@ -57,7 +57,8 @@ pub mod prelude {
     };
     pub use crate::receiver::{ReceiveLoopControl, Receiver};
     pub use crate::sender::{
-        MessageIdStart, SendFailure, SendRequest, SendScratch, Sender, SenderBuilder,
+        DestinationFailure, FanoutFailure, FanoutRequest, MessageIdStart, SendFailure, SendRequest,
+        SendScratch, Sender, SenderBuilder,
     };
     pub use crate::{Result, UniUdpError};
 }

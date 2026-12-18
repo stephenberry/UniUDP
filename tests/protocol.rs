@@ -5,6 +5,8 @@ mod common;
 mod auth;
 #[path = "protocol/core.rs"]
 mod core;
+#[path = "protocol/fanout.rs"]
+mod fanout;
 #[path = "protocol/fec.rs"]
 mod fec;
 #[path = "protocol/parser.rs"]

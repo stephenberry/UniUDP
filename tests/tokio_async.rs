@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
-use uniudp::options::{ReceiveOptions, SendIdentityOverrides, SendOptions};
+use uniudp::options::{FecMode, ReceiveOptions, SendIdentityOverrides, SendOptions};
 use uniudp::receiver::{ReceiveLoopControl, Receiver};
-use uniudp::sender::{SendRequest, SendScratch, Sender};
+use uniudp::sender::{FanoutRequest, SendRequest, SendScratch, Sender};
 
 #[tokio::test(flavor = "current_thread")]
 async fn tokio_socket_send_receive_end_to_end() {
@@ -233,4 +233,113 @@ async fn tokio_send_with_scratch_reuses_sender_buffers() {
 
     assert_eq!(report1.materialize_payload_lossy(), b"first");
     assert_eq!(report2.materialize_payload_lossy(), b"second");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_fanout_delivers_one_key_to_every_destination() {
+    let sender_socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind sender socket");
+    let receiver_a = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind receiver a");
+    let receiver_b = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind receiver b");
+    let destinations = [
+        receiver_a.local_addr().expect("receiver a addr"),
+        receiver_b.local_addr().expect("receiver b addr"),
+    ];
+    let payload: Vec<u8> = (0..1500).map(|i| (i % 251) as u8).collect();
+    let tx = Sender::new();
+
+    let key = tx
+        .send_fanout_with_tokio_socket(
+            &sender_socket,
+            FanoutRequest::new(&destinations, &payload).with_options(
+                SendOptions::new()
+                    .with_chunk_size(256)
+                    .with_redundancy(2)
+                    .with_fec_mode(FecMode::ReedSolomon {
+                        data_shards: 4,
+                        parity_shards: 2,
+                    }),
+            ),
+        )
+        .await
+        .expect("async fan-out send should succeed");
+
+    for socket in [&receiver_a, &receiver_b] {
+        let report = Receiver::new()
+            .receive_message_async(
+                socket,
+                ReceiveOptions::new()
+                    .with_key(key)
+                    .with_inactivity_timeout(Duration::from_millis(200))
+                    .with_overall_timeout(Duration::from_secs(2)),
+            )
+            .await
+            .expect("async receive should succeed");
+        assert!(report.is_complete());
+        assert_eq!(report.materialize_payload_lossy(), payload);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tokio_fanout_drops_failed_destination_and_reuses_scratch() {
+    let sender_socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind sender socket");
+    let receiver_socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind receiver");
+    let failing = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        std::net::Ipv6Addr::LOCALHOST,
+        9,
+        0,
+        0,
+    ));
+    let tx = Sender::new();
+    let mut scratch = SendScratch::new();
+
+    let receive = |key| {
+        let socket = &receiver_socket;
+        async move {
+            Receiver::new()
+                .receive_message_async(
+                    socket,
+                    ReceiveOptions::new()
+                        .with_key(key)
+                        .with_inactivity_timeout(Duration::from_millis(200))
+                        .with_overall_timeout(Duration::from_secs(2)),
+                )
+                .await
+                .expect("async receive should succeed")
+                .materialize_payload_lossy()
+        }
+    };
+
+    let destinations = [failing, receiver_socket.local_addr().unwrap()];
+    let failure = tx
+        .send_fanout_with_tokio_socket_with_scratch(
+            &sender_socket,
+            FanoutRequest::new(&destinations, b"first"),
+            &mut scratch,
+        )
+        .await
+        .expect_err("ipv6 destination fails");
+    assert_eq!(failure.destination_failures().len(), 1);
+    assert_eq!(failure.destination_failures()[0].destination(), failing);
+    let first_key = failure.key().expect("fan-out failure carries the key");
+    assert_eq!(receive(first_key).await, b"first");
+
+    let destinations = [receiver_socket.local_addr().unwrap()];
+    let second_key = tx
+        .send_fanout_with_tokio_socket_with_scratch(
+            &sender_socket,
+            FanoutRequest::new(&destinations, b"second"),
+            &mut scratch,
+        )
+        .await
+        .expect("fan-out send with reused scratch");
+    assert_eq!(second_key.message_id, first_key.message_id + 1);
+    assert_eq!(receive(second_key).await, b"second");
 }

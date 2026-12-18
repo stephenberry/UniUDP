@@ -210,6 +210,34 @@ For most workloads, **`data_shards: 4, parity_shards: 2`** is a good starting po
 
 Each `Sender` has a 128-bit `SenderId` and a random `session_nonce`. Together with a monotonically increasing `message_id`, these form a `MessageKey` that uniquely identifies every message. The receiver uses this identity triple for deduplication, replay protection, and freshness checks.
 
+### Sending One Message to Several Destinations
+
+`message_id` must increase for every send, so sending the same message to several addresses one by one gives each copy a different key. `send_fanout_with_socket` sends one message to a list of destinations, such as the broadcast addresses of several subnets, under a single `MessageKey`. A receiver that hears more than one copy completes the message once and rejects the extra copies the same way it rejects repeats from `redundancy > 1`: as replay or source-policy rejections while the message is being reassembled, and as `duplicate_packets` after it completes. With `strict_rejections` on, the first extra copy fails the receive, so leave it off where copies can overlap.
+
+```rust,no_run
+use std::net::{SocketAddr, UdpSocket};
+use uniudp::sender::{FanoutRequest, Sender};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let socket = UdpSocket::bind("0.0.0.0:0")?;
+socket.set_broadcast(true)?;
+let destinations: [SocketAddr; 2] = ["10.0.1.255:5000".parse()?, "10.0.2.255:5000".parse()?];
+
+let tx = Sender::new();
+match tx.send_fanout_with_socket(&socket, FanoutRequest::new(&destinations, b"hello")) {
+    Ok(key) => println!("sent {key} to every destination"),
+    Err(failure) => {
+        eprintln!("{failure}");
+        // A destination that fails is dropped; the others still get the whole message.
+        for missed in failure.destination_failures() {
+            eprintln!("not delivered to {}: {}", missed.destination(), missed.error());
+        }
+    }
+}
+# Ok(())
+# }
+```
+
 ### Source Policies
 
 Control which network sources the receiver accepts packets from:
@@ -371,7 +399,7 @@ if used * 10 > limit * 8 {
 
 | Module | Contents |
 |--------|----------|
-| `uniudp::sender` | `Sender`, `SenderBuilder`, `SendRequest`, `SendFailure`, `MessageIdStart` |
+| `uniudp::sender` | `Sender`, `SenderBuilder`, `SendRequest`, `FanoutRequest`, `SendFailure`, `FanoutFailure`, `DestinationFailure`, `MessageIdStart` |
 | `uniudp::receiver` | `Receiver`, `ReceiveLoopControl` |
 | `uniudp::options` | `SendOptions`, `ReceiveOptions`, `SendIdentityOverrides`, `ReceiveDiagnostics` |
 | `uniudp::message` | `MessageKey`, `SenderId`, `SourcePolicy`, `MessageReport`, `CompletionReason` |
