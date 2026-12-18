@@ -188,6 +188,30 @@ fn randomized_packet_parse_fuzzing() {
     }
 }
 
+/// Most datagrams one case of `randomized_end_to_end_matrix` may send.
+///
+/// Each case sends its whole message before the receiver reads anything, so
+/// every datagram must fit in the receive socket's buffer or it is dropped.
+/// Linux defaults that buffer to 212,992 bytes and charges about 1 KiB per
+/// small datagram, so roughly 208 fit. An unprivileged process cannot raise
+/// it past `net.core.rmem_max`, which is the same value on GitHub runners.
+/// The cap leaves room for copies left over from the previous case.
+const MAX_DATAGRAMS_PER_CASE: usize = 128;
+
+/// Datagrams one attempt of a message sends: every data chunk, plus the
+/// parity shards of each FEC group (a partial last group included).
+fn datagrams_per_attempt(payload_len: usize, chunk_size: u16, fec_mode: FecMode) -> usize {
+    let chunks = payload_len.div_ceil(usize::from(chunk_size)).max(1);
+    let parity = match fec_mode {
+        FecMode::None => 0,
+        FecMode::ReedSolomon {
+            data_shards,
+            parity_shards,
+        } => chunks.div_ceil(usize::from(data_shards)) * usize::from(parity_shards),
+    };
+    chunks + parity
+}
+
 #[test]
 fn randomized_end_to_end_matrix() {
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -205,7 +229,7 @@ fn randomized_end_to_end_matrix() {
         rng.fill_bytes(&mut payload);
 
         let chunk_size = (rng.next_usize(224) + 32) as u16;
-        let redundancy = (rng.next_usize(3) + 1) as u16;
+        let drawn_redundancy = (rng.next_usize(3) + 1) as u16;
         let fec_mode = if rng.gen_bool_ratio(1, 3) {
             FecMode::None
         } else {
@@ -215,6 +239,17 @@ fn randomized_end_to_end_matrix() {
             }
         };
         let sender_id = SenderId(rng.next_u128());
+
+        // Lower redundancy where the whole send would overflow the receive
+        // buffer; the random draws above stay in the same order.
+        let per_attempt = datagrams_per_attempt(payload_len, chunk_size, fec_mode);
+        let redundancy_cap =
+            u16::try_from(MAX_DATAGRAMS_PER_CASE / per_attempt).unwrap_or(u16::MAX);
+        let redundancy = drawn_redundancy.min(redundancy_cap);
+        assert!(
+            redundancy >= 1 && usize::from(redundancy) * per_attempt <= MAX_DATAGRAMS_PER_CASE,
+            "case {case_index} sends {per_attempt} datagrams per attempt, over the cap of {MAX_DATAGRAMS_PER_CASE}"
+        );
         let message_id = 100_000 + case_index;
 
         let sent_key = tx
